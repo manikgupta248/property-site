@@ -204,7 +204,60 @@ function number(cell) {
 }
 const text = cell => !cell || cell.v == null || cell.t === "e" ? "" : String(cell.t === "n" && !/[a-z]/i.test(cell.w || "") ? cell.v : cell.w || cell.v).trim();
 
+/* Finds pictures inserted in the Excel: { "tab name": [{ row, col, url }] } */
+function findPictures(book) {
+  const out = {}, files = book.files || {}, names = {}, urls = {};
+  Object.keys(files).forEach(k => names[k.replace(/^\//, "").toLowerCase()] = files[k]);
+  const bytes = path => { const f = names[path.toLowerCase()]; return f && f.content ? new Uint8Array(f.content) : null; };
+  const xml = path => { const b = path && bytes(path); return b && new DOMParser().parseFromString(new TextDecoder().decode(b), "text/xml"); };
+  const all = (node, tag) => node ? [...node.getElementsByTagNameNS("*", tag)] : [];
+  const rid = (node, name) => { const a = [...node.attributes].find(x => x.localName === name && x.prefix); return a && a.value; };
+  const links = path => {
+    const cut = path.lastIndexOf("/") + 1, map = {};
+    all(xml(path.slice(0, cut) + "_rels/" + path.slice(cut) + ".rels"), "Relationship").forEach(r =>
+      map[r.getAttribute("Id")] = { type: r.getAttribute("Type"), path: new URL(r.getAttribute("Target"), "http://x/" + path).pathname.slice(1).replace(/%20/g, " ") });
+    return map;
+  };
+  const picture = path => {
+    const kind = { png: "png", jpg: "jpeg", jpeg: "jpeg", gif: "gif", webp: "webp", bmp: "bmp" }[path.split(".").pop().toLowerCase()], b = kind && bytes(path);
+    return b ? urls[path] = urls[path] || URL.createObjectURL(new Blob([b], { type: "image/" + kind })) : "";
+  };
+  /* "Place in Cell" pictures */
+  const meta = xml("xl/metadata.xml"), rich = all(xml("xl/richData/rdrichvalue.xml"), "rv");
+  const relIds = all(xml("xl/richData/richValueRel.xml"), "rel").map(r => rid(r, "id")), relLinks = links("xl/richData/richValueRel.xml");
+  const future = all(meta, "futureMetadata").find(f => f.getAttribute("name") === "XLRICHVALUE"), values = all(all(meta, "valueMetadata")[0], "rc");
+  const inCell = vm => {
+    const rc = values[vm - 1], block = rc && all(future, "bk")[rc.getAttribute("v")], rvb = all(block, "rvb")[0], rv = rvb && rich[rvb.getAttribute("i")];
+    const link = rv && relLinks[relIds[Number(all(rv, "v")[0].textContent)]];
+    return link ? picture(link.path) : "";
+  };
+  const sheets = links("xl/workbook.xml");
+  all(xml("xl/workbook.xml"), "sheet").forEach(sh => {
+    const link = sheets[rid(sh, "id")], doc = link && xml(link.path), found = out[sh.getAttribute("name")] = [];
+    if (!doc) return;
+    all(doc, "c").filter(c => c.getAttribute("vm")).forEach(c => {
+      const at = XLSX.utils.decode_cell(c.getAttribute("r")), url = inCell(Number(c.getAttribute("vm")));
+      if (url) found.push({ row: at.r, col: at.c, url });
+    });
+    /* Pictures placed over cells: the top-left corner decides the row */
+    Object.values(links(link.path)).filter(l => /\/drawing$/.test(l.type)).forEach(l => {
+      const media = links(l.path);
+      all(xml(l.path), "from").forEach(from => {
+        const row = Number(all(from, "row")[0].textContent), col = Number(all(from, "col")[0].textContent);
+        all(from.parentNode, "blip").forEach(b => {
+          const m = media[rid(b, "embed")], url = m && picture(m.path);
+          if (url && !found.some(x => x.row === row && x.url === url)) found.push({ row, col, url });
+        });
+      });
+    });
+    found.sort((a, b) => a.col - b.col);
+  });
+  return out;
+}
+
 function readWorkbook(book) {
+  let pictures = {};
+  try { pictures = findPictures(book); } catch (err) { console.error("Pictures in the Excel could not be read", err); }
   const wanted = { businessname: "businessName", headline: "headline", introduction: "intro", aboutus: "about", whatsappnumber: "whatsapp",
     phone: "phone", email: "email", officeaddress: "address", reranumber: "rera" };
   for (const name of book.SheetNames) {
@@ -229,11 +282,13 @@ function readWorkbook(book) {
       const cell = k => k in col ? at(r, col[k]) : undefined, get = k => text(cell(k));
       const status = get("status") || "Available";
       if (!get("propertyname") || /^hid/i.test(status)) continue;
+      const inserted = (pictures[name] || []).filter(x => x.row === r), isQr = x => x.col === col.reraqrphoto;
+      const photos = [...inserted.filter(x => !isQr(x)).map(x => x.url), ...list(get("photos"))], qr = inserted.find(isQr);
       PROPERTIES.push({ category: name.trim(), title: get("propertyname"), type: get("propertytype") || name.trim(), description: get("detail"),
         developer: get("developer"), location: get("location"), city: get("city"), config: get("configuration"),
         price: number(cell("pricefrom")), priceTo: number(cell("priceto")), area: number(cell("areafrom")), areaTo: number(cell("areato")),
         possession: get("possession"), status, featured: /^y/i.test(get("featured")), features: list(get("highlights")),
-        photos: list(get("photos")), rera: get("reranumber"), qr: get("reraqrphoto") });
+        photos, rera: get("reranumber"), qr: qr ? qr.url : get("reraqrphoto") });
     }
   }
 }
@@ -267,7 +322,7 @@ const drawing = p => {
   const d = /plot|land/.test(t) ? "Plot" : /villa|cottage/.test(t) ? "Villa" : /shop|virtual|mall|food|office/.test(t) ? "Commercial" : /low|airbnb|air bnb/.test(t) ? "LowRise" : "Flat";
   return `<svg viewBox="0 0 320 200" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Drawing, no photo added yet"><path d="M0 185h320v15H0z" fill="#b4c5e3"/>${drawings[d]}</svg>`;
 };
-const file = name => /^https?:/i.test(name) ? name : name.split("/").map(encodeURIComponent).join("/");
+const file = name => /^(https?|blob):/i.test(name) ? name : name.split("/").map(encodeURIComponent).join("/");
 const picture = (p, name) => name ? `<img src="${esc(file(name))}" alt="${esc(p.title)}" data-p="${PROPERTIES.indexOf(p)}">` : drawing(p);
 const photoBox = (p, name = p.photos[0]) => `<div class="photo">${picture(p, name)}${/^available$/i.test(p.status) ? "" : `<span class="tag ${isSold(p) ? "sold" : ""}">${esc(p.status)}</span>`}</div>`;
 /* If a photo name is wrong, show the drawing instead of a broken picture */
@@ -359,7 +414,7 @@ details();
   try {
     const reply = await fetch(EXCEL_FILE, { cache: "no-cache" });
     if (!reply.ok) throw new Error(EXCEL_FILE + " was not found (" + reply.status + ")");
-    readWorkbook(XLSX.read(await reply.arrayBuffer(), { type: "array" }));
+    readWorkbook(XLSX.read(await reply.arrayBuffer(), { type: "array", bookFiles: true }));
     details(); tabs(); render();
     const star = PROPERTIES.find(p => p.featured && !isSold(p));
     if (star) {
